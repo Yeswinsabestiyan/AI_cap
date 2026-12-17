@@ -49,7 +49,7 @@ def connect_raw_stream():
     return sock
 
 
-def process_frame(raw, denoise=20, sharpness=0.5):
+def process_frame(raw, denoise=16, sharpness=0.65):
     # I2SCamera packs little-endian RGB565; COLOR_BGR5652BGR outputs OpenCV BGR directly
     data = np.frombuffer(raw, dtype=np.uint8).reshape(HEIGHT, WIDTH, 2)
     image = cv2.cvtColor(data, cv2.COLOR_BGR5652BGR)
@@ -57,14 +57,22 @@ def process_frame(raw, denoise=20, sharpness=0.5):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     focus_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
+    # Separate luma (Y) and chroma (Cr/Cb): smooth color speckles without blurring edges
     if denoise > 0:
-        image = cv2.bilateralFilter(image, d=5, sigmaColor=denoise, sigmaSpace=denoise)
+        ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+        y, cr, cb = cv2.split(ycrcb)
+        cr = cv2.GaussianBlur(cr, (5, 5), 1.4)
+        cb = cv2.GaussianBlur(cb, (5, 5), 1.4)
+        y = cv2.bilateralFilter(y, d=5, sigmaColor=denoise, sigmaSpace=denoise)
+        image = cv2.cvtColor(cv2.merge([y, cr, cb]), cv2.COLOR_YCrCb2BGR)
 
+    # Two-stage Lanczos4 upscale with mid-stage unsharp mask for crisp, non-blocky edges
+    mid = cv2.resize(image, (320, 240), interpolation=cv2.INTER_LANCZOS4)
     if sharpness > 0:
-        blurred = cv2.GaussianBlur(image, (0, 0), 0.8)
-        image = cv2.addWeighted(image, 1.0 + sharpness, blurred, -sharpness, 0)
+        blurred = cv2.GaussianBlur(mid, (0, 0), 1.0)
+        mid = cv2.addWeighted(mid, 1.0 + sharpness, blurred, -sharpness, 0)
 
-    display = cv2.resize(image, (800, 600), interpolation=cv2.INTER_LANCZOS4)
+    display = cv2.resize(mid, (800, 600), interpolation=cv2.INTER_LANCZOS4)
     return display, focus_score
 
 

@@ -126,19 +126,24 @@ def process_frame(raw, swap_bytes, swap_rb, denoise_strength, sharpness, auto_wb
     if auto_wb:
         image = gray_world_wb(image)
 
-    # Edge-preserving denoise to reduce RGB565 banding & sensor grain
+    # Separate luma (Y) and chroma (Cr/Cb): smooth color speckles without blurring edges
     if denoise_strength > 0:
-        image = cv2.bilateralFilter(
-            image, d=5, sigmaColor=denoise_strength, sigmaSpace=denoise_strength
+        ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+        y, cr, cb = cv2.split(ycrcb)
+        cr = cv2.GaussianBlur(cr, (5, 5), 1.4)
+        cb = cv2.GaussianBlur(cb, (5, 5), 1.4)
+        y = cv2.bilateralFilter(
+            y, d=5, sigmaColor=denoise_strength, sigmaSpace=denoise_strength
         )
+        image = cv2.cvtColor(cv2.merge([y, cr, cb]), cv2.COLOR_YCrCb2BGR)
 
-    # Gentle unsharp mask before upscaling
+    # Two-stage Lanczos4 upscale with mid-stage unsharp mask for crisp, non-blocky edges
+    mid = cv2.resize(image, (320, 240), interpolation=cv2.INTER_LANCZOS4)
     if sharpness > 0:
-        blurred = cv2.GaussianBlur(image, (0, 0), 0.8)
-        image = cv2.addWeighted(image, 1.0 + sharpness, blurred, -sharpness, 0)
+        blurred = cv2.GaussianBlur(mid, (0, 0), 1.0)
+        mid = cv2.addWeighted(mid, 1.0 + sharpness, blurred, -sharpness, 0)
 
-    # Smooth upscaling for display
-    upscaled = cv2.resize(image, (800, 600), interpolation=cv2.INTER_LANCZOS4)
+    upscaled = cv2.resize(mid, (800, 600), interpolation=cv2.INTER_LANCZOS4)
     return upscaled, focus_score
 
 
@@ -154,8 +159,8 @@ def main():
     # Default 0/0 matches I2SCamera little-endian RGB565 -> OpenCV BGR
     cv2.createTrackbar("Swap Bytes", WINDOW_NAME, 0, 1, lambda x: None)
     cv2.createTrackbar("Swap Colours", WINDOW_NAME, 0, 1, lambda x: None)
-    cv2.createTrackbar("Denoise", WINDOW_NAME, 20, 50, lambda x: None)
-    cv2.createTrackbar("Sharpness", WINDOW_NAME, 5, 15, lambda x: None)
+    cv2.createTrackbar("Denoise", WINDOW_NAME, 16, 50, lambda x: None)
+    cv2.createTrackbar("Sharpness", WINDOW_NAME, 6, 15, lambda x: None)
     cv2.createTrackbar("Auto WB", WINDOW_NAME, 0, 1, lambda x: None)
 
     print("\nAI Cap running!")
