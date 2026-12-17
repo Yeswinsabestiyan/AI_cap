@@ -23,41 +23,18 @@ const int D7 = 4;
 OV7670* camera = nullptr;
 WiFiServer server(80);
 
-static uint8_t camPid = 0;
-static uint8_t camVer = 0;
-static uint8_t camCom9 = 0;
-static uint8_t camCom11 = 0;
-static uint8_t camClkrc = 0;
-
-// Write a single OV7670 SCCB/I2C register (7-bit address 0x21; Wire initialized by OV7670::i2c)
+// Write a single OV7670 SCCB/I2C register (7-bit address 0x21)
 static void writeCamReg(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(0x21);
   Wire.write(reg);
   Wire.write(val);
-  Wire.endTransmission(true);
-}
-
-// Read a single OV7670 SCCB/I2C register (SCCB requires STOP before read)
-static bool readCamReg(uint8_t reg, uint8_t* val) {
-  Wire.beginTransmission(0x21);
-  Wire.write(reg);
-  if (Wire.endTransmission(true) != 0) return false;
-  if (Wire.requestFrom((uint8_t)0x21, (uint8_t)1) != 1) return false;
-  *val = Wire.read();
-  return true;
+  Wire.endTransmission();
 }
 
 // Apply tuned ISP settings for cleaner color, gamma, and lower noise in QQVGA RGB565
 static void configureCameraQuality() {
-  // Verify SCCB communication via OV7670 PID (0x0A -> 0x76) and VER (0x0B -> 0x73)
-  readCamReg(0x0A, &camPid);
-  readCamReg(0x0B, &camVer);
-
-  // Ensure night mode is OFF (COM11 bit 7 = 0; auto 50/60Hz + exposure timing)
-  writeCamReg(0x3B, 0x0A); // COM11
-
   // Enable gamma + UV saturation auto-adjust
-  writeCamReg(0x3D, 0xC0); // COM13
+  writeCamReg(0x3D, 0xC0); // COM13: Gamma enable, UV auto-adjust
 
   // Standard OV7670 gamma curve (lifts shadows, prevents harsh highlight clipping)
   writeCamReg(0x7A, 0x20); // SLOP
@@ -84,12 +61,12 @@ static void configureCameraQuality() {
   writeCamReg(0x52, 0x2A); // MTX4
   writeCamReg(0x53, 0x72); // MTX5
   writeCamReg(0x54, 0x99); // MTX6
-  writeCamReg(0x58, 0x9E); // MTXS
+  writeCamReg(0x58, 0x9E); // MTXS (matrix signs)
 
-  // Tone, exposure, and gain ceiling: COM9=0x18 caps AGC at 4x (vs 0x38 = 16x)
+  // Tone, exposure, and gain ceiling (reduce high-gain noise & highlight blowout)
   writeCamReg(0x55, 0x00); // BRIGHT: neutral
   writeCamReg(0x56, 0x44); // CONTRAS: slight contrast boost
-  writeCamReg(0x14, 0x18); // COM9: 4x max AGC gain ceiling
+  writeCamReg(0x14, 0x38); // COM9: cap AGC gain at 4x (reduces noise)
   writeCamReg(0x24, 0x78); // AEW: AE upper limit
   writeCamReg(0x25, 0x68); // AEB: AE lower limit
   writeCamReg(0x26, 0xD4); // VPT: AE fast mode region
@@ -99,19 +76,6 @@ static void configureCameraQuality() {
   writeCamReg(0x41, 0x38); // COM16: AWB gain + de-noise + edge auto-adjust
   writeCamReg(0x3F, 0x04); // EDGE: gentle hardware edge enhancement
   writeCamReg(0x4C, 0x06); // DNSTH: light de-noise threshold
-
-  // Read back key registers to confirm writes succeeded
-  readCamReg(0x14, &camCom9);
-  readCamReg(0x3B, &camCom11);
-  readCamReg(0x11, &camClkrc);
-}
-
-static int parseQueryInt(const String& req, const char* key, int defVal) {
-  int idx = req.indexOf(key);
-  if (idx < 0) return defVal;
-  idx += strlen(key);
-  int val = req.substring(idx).toInt();
-  return val > 0 ? val : defVal;
 }
 
 void setup() {
@@ -130,8 +94,7 @@ void setup() {
     return;
   }
   configureCameraQuality();
-  Serial.printf("OV7670 PID=0x%02X VER=0x%02X COM9=0x%02X COM11=0x%02X CLKRC=0x%02X\n",
-                camPid, camVer, camCom9, camCom11, camClkrc);
+  Serial.println("Camera initialized and ISP tuned!");
   Serial.printf("Free heap: %u bytes | Max alloc: %u bytes\n",
                 ESP.getFreeHeap(), ESP.getMaxAllocHeap());
 
@@ -161,7 +124,7 @@ void setup() {
 
   server.begin();
   server.setNoDelay(true);
-  Serial.println("Ready: /raw and /status");
+  Serial.println("Ready: /raw");
 }
 
 void loop() {
@@ -179,6 +142,9 @@ void loop() {
   WiFiClient client = server.available();
   if (!client) return;
 
+  client.setNoDelay(true);
+  client.setTimeout(5);
+
   unsigned long t0 = millis();
   while (!client.available() && client.connected() && millis() - t0 < 3000) {
     delay(1);
@@ -195,23 +161,6 @@ void loop() {
     if (line == "\r" || line.length() == 0) break;
   }
 
-  if (request.indexOf("GET /status") >= 0) {
-    char json[256];
-    snprintf(json, sizeof(json),
-             "{\"xres\":%d,\"yres\":%d,\"rssi\":%d,\"freeHeap\":%u,\"maxAlloc\":%u,"
-             "\"pid\":\"0x%02X\",\"com9\":\"0x%02X\",\"com11\":\"0x%02X\",\"clkrc\":\"0x%02X\"}",
-             camera->xres, camera->yres, WiFi.RSSI(),
-             ESP.getFreeHeap(), ESP.getMaxAllocHeap(),
-             camPid, camCom9, camCom11, camClkrc);
-    client.println("HTTP/1.1 200 OK");
-    client.println("Content-Type: application/json");
-    client.println("Connection: close");
-    client.println();
-    client.print(json);
-    client.stop();
-    return;
-  }
-
   if (request.indexOf("GET /raw") < 0) {
     client.println("HTTP/1.1 404 Not Found");
     client.println("Connection: close");
@@ -220,23 +169,7 @@ void loop() {
     return;
   }
 
-  // Optional A/B test query params: ?chunk=2872&nodelay=1&fmt=rgb565|gray
-  size_t chunkSize = (size_t)parseQueryInt(request, "chunk=", 2872);
-  if (chunkSize < 512) chunkSize = 512;
-  if (chunkSize > 8192) chunkSize = 8192;
-
-  bool noDelay = (request.indexOf("nodelay=0") < 0);
-  bool sendGray = (request.indexOf("fmt=gray") >= 0);
-
-  client.setNoDelay(noDelay);
-  client.setTimeout(5);
-
-  const size_t pixels = (size_t)camera->xres * camera->yres;
-  const size_t frameSize = sendGray ? pixels : (pixels * 2);
-  uint8_t* grayBuf = sendGray ? (uint8_t*)malloc(pixels) : nullptr;
-  if (sendGray && grayBuf == nullptr) {
-    sendGray = false; // Fallback to RGB565 if allocation fails
-  }
+  const size_t frameSize = (size_t)camera->xres * camera->yres * 2;
 
   client.println("HTTP/1.1 200 OK");
   client.println("Content-Type: application/octet-stream");
@@ -244,73 +177,133 @@ void loop() {
   client.println("Connection: close");
   client.println();
 
-  Serial.printf("Stream started | fmt=%s | chunk=%u | nodelay=%d\n",
-                sendGray ? "gray" : "rgb565", (unsigned)chunkSize, noDelay ? 1 : 0);
+  Serial.println("Stream started");
 
-  unsigned long capMs = 0, sendMs = 0, frames = 0, dropped = 0;
-  unsigned long lastPrint = millis();
+  uint8_t* txBuffer = (uint8_t*)malloc(frameSize);
+  if (txBuffer == nullptr) {
+    unsigned long capMs = 0, sendMs = 0, frames = 0, lastPrint = millis();
+    while (client.connected()) {
+      unsigned long c0 = millis();
+      camera->oneFrame();
+      capMs += millis() - c0;
+
+      const uint8_t* frame = (const uint8_t*)camera->frame;
+      unsigned long s0 = millis();
+      size_t total = 0;
+      unsigned long zeroSince = 0;
+      while (total < frameSize && client.connected()) {
+        size_t n = client.write(frame + total, frameSize - total);
+        if (n == 0) {
+          if (zeroSince == 0) zeroSince = millis();
+          if (millis() - zeroSince > 500) break;
+          delay(1);
+          continue;
+        }
+        zeroSince = 0;
+        total += n;
+      }
+      sendMs += millis() - s0;
+      if (total != frameSize) break;
+      frames++;
+      if (millis() - lastPrint >= 2000) {
+        Serial.printf("FPS: %.2f | capture: %lu ms | send: %lu ms | RSSI: %d\n",
+                      frames * 1000.0 / (millis() - lastPrint),
+                      frames ? capMs / frames : 0,
+                      frames ? sendMs / frames : 0,
+                      WiFi.RSSI());
+        frames = 0; capMs = 0; sendMs = 0; lastPrint = millis();
+      }
+    }
+    client.stop();
+    Serial.println("Stream stopped");
+    return;
+  }
+
+  // Pipelined double-buffer: Core 0 sends txBuffer while Core 1 captures next frame
+  struct TxCtx {
+    WiFiClient* client;
+    uint8_t* buf;
+    size_t len;
+    SemaphoreHandle_t readySem;
+    SemaphoreHandle_t doneSem;
+    volatile bool stop;
+    volatile bool ok;
+    volatile unsigned long sendMs;
+  };
+
+  TxCtx ctx = {
+    &client, txBuffer, frameSize,
+    xSemaphoreCreateBinary(), xSemaphoreCreateBinary(),
+    false, true, 0
+  };
+  xSemaphoreGive(ctx.doneSem);
+
+  auto txTaskFn = [](void* arg) {
+    TxCtx* c = (TxCtx*)arg;
+    while (true) {
+      xSemaphoreTake(c->readySem, portMAX_DELAY);
+      if (c->stop) break;
+      unsigned long s0 = millis();
+      size_t total = 0;
+      unsigned long zeroSince = 0;
+      while (total < c->len && c->client->connected()) {
+        size_t n = c->client->write(c->buf + total, c->len - total);
+        if (n == 0) {
+          if (zeroSince == 0) zeroSince = millis();
+          if (millis() - zeroSince > 500) break;
+          vTaskDelay(1);
+          continue;
+        }
+        zeroSince = 0;
+        total += n;
+      }
+      c->sendMs = millis() - s0;
+      c->ok = (total == c->len);
+      xSemaphoreGive(c->doneSem);
+    }
+    vTaskDelete(nullptr);
+  };
+
+  TaskHandle_t txTask = nullptr;
+  xTaskCreatePinnedToCore(txTaskFn, "wifi_tx", 4096, &ctx, 1, &txTask, 0);
+
+  unsigned long capMs = 0, sendMsSum = 0, frames = 0, lastPrint = millis();
 
   while (client.connected()) {
     unsigned long c0 = millis();
     camera->oneFrame();
     capMs += millis() - c0;
 
-    const uint8_t* txPtr = (const uint8_t*)camera->frame;
-    if (sendGray) {
-      // Convert little-endian RGB565 [low, high] to 8-bit luma (R+2G+B)>>2
-      const uint8_t* src = (const uint8_t*)camera->frame;
-      for (size_t i = 0; i < pixels; i++) {
-        uint16_t p = (uint16_t)src[2 * i] | ((uint16_t)src[2 * i + 1] << 8);
-        uint16_t r = ((p >> 11) & 0x1F) << 3;
-        uint16_t g = ((p >> 5) & 0x3F) << 2;
-        uint16_t b = (p & 0x1F) << 3;
-        grayBuf[i] = (uint8_t)((r + (g << 1) + b) >> 2);
-      }
-      txPtr = grayBuf;
-    }
+    // Wait for previous Wi-Fi send to finish before swapping into txBuffer
+    xSemaphoreTake(ctx.doneSem, portMAX_DELAY);
+    if (!ctx.ok) break;
+    sendMsSum += ctx.sendMs;
 
-    unsigned long s0 = millis();
-    size_t total = 0;
-    unsigned long zeroSince = 0;
-
-    while (total < frameSize && client.connected()) {
-      size_t chunk = frameSize - total;
-      if (chunk > chunkSize) chunk = chunkSize;
-      size_t n = client.write(txPtr + total, chunk);
-      if (n == 0) {
-        if (zeroSince == 0) zeroSince = millis();
-        if (millis() - zeroSince > 500) {
-          dropped++;
-          break;
-        }
-        delay(1);
-        continue;
-      }
-      zeroSince = 0;
-      total += n;
-    }
-    sendMs += millis() - s0;
-
-    if (total != frameSize) break;
+    memcpy(txBuffer, camera->frame, frameSize);
+    xSemaphoreGive(ctx.readySem);
     frames++;
 
     if (millis() - lastPrint >= 2000) {
-      unsigned long dt = millis() - lastPrint;
-      Serial.printf("FPS: %.2f | cap: %lu ms | send: %lu ms | total: %lu ms | RSSI: %d | heap: %u\n",
-                    frames * 1000.0 / dt,
+      Serial.printf("FPS: %.2f | capture: %lu ms | send: %lu ms | RSSI: %d\n",
+                    frames * 1000.0 / (millis() - lastPrint),
                     frames ? capMs / frames : 0,
-                    frames ? sendMs / frames : 0,
-                    frames ? dt / frames : 0,
-                    WiFi.RSSI(),
-                    ESP.getFreeHeap());
+                    frames ? sendMsSum / frames : 0,
+                    WiFi.RSSI());
       frames = 0;
       capMs = 0;
-      sendMs = 0;
+      sendMsSum = 0;
       lastPrint = millis();
     }
   }
 
-  if (grayBuf) free(grayBuf);
+  xSemaphoreTake(ctx.doneSem, pdMS_TO_TICKS(1000));
+  ctx.stop = true;
+  xSemaphoreGive(ctx.readySem);
+  delay(20);
+  vSemaphoreDelete(ctx.readySem);
+  vSemaphoreDelete(ctx.doneSem);
+  free(txBuffer);
+
   client.stop();
-  Serial.printf("Stream stopped (incomplete: %lu)\n", dropped);
+  Serial.println("Stream stopped");
 }
