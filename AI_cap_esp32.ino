@@ -7,7 +7,7 @@
 #define SEND_MODE           0               // 0 = RGB565 (38400 B), 1 = RGB332 (19200 B), 2 = GRAY8 (19200 B)
 #define TCP_CHUNK_SIZE      2872            // Test: 1436, 2872, 5744
 #define TCP_NODELAY_ENABLED true            // Test: true, false
-#define PIPELINE_SEND       0               // Overlapping capture with WiFi caused scrambled pixels earlier, so default is 0 (clean frames).
+#define PIPELINE_SEND       1               // Overlapping capture with WiFi caused scrambled pixels earlier, so default is 0 (clean frames).
 #define WIFI_TX_POWER       WIFI_POWER_15dBm // Default 15 dBm (19.5 dBm can brown out on battery)
 
 // Sensor clock stepping constants (OV7670 library enables 8 MHz XCLK)
