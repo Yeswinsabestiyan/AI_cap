@@ -143,7 +143,7 @@ def process_frame(raw, swap_bytes, swap_rb, denoise_strength, sharpness, auto_wb
         blurred = cv2.GaussianBlur(mid, (0, 0), 1.0)
         mid = cv2.addWeighted(mid, 1.0 + sharpness, blurred, -sharpness, 0)
 
-    upscaled = cv2.resize(mid, (800, 600), interpolation=cv2.INTER_LANCZOS4)
+    upscaled = cv2.resize(mid, (640, 480), interpolation=cv2.INTER_LANCZOS4)
     return upscaled, focus_score
 
 
@@ -154,7 +154,7 @@ def main():
     thread.start()
 
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW_NAME, 960, 720)
+    cv2.resizeWindow(WINDOW_NAME, 640, 480)
 
     # Default 0/0 matches I2SCamera little-endian RGB565 -> OpenCV BGR
     cv2.createTrackbar("Swap Bytes", WINDOW_NAME, 0, 1, lambda x: None)

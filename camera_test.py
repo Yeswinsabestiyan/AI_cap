@@ -72,7 +72,7 @@ def process_frame(raw, denoise=16, sharpness=0.65):
         blurred = cv2.GaussianBlur(mid, (0, 0), 1.0)
         mid = cv2.addWeighted(mid, 1.0 + sharpness, blurred, -sharpness, 0)
 
-    display = cv2.resize(mid, (800, 600), interpolation=cv2.INTER_LANCZOS4)
+    display = cv2.resize(mid, (640, 480), interpolation=cv2.INTER_LANCZOS4)
     return display, focus_score
 
 
