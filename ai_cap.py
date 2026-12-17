@@ -6,92 +6,115 @@ import cv2
 
 ESP32_IP = "192.168.0.106"
 PORT = 80
-
 WIDTH = 160
 HEIGHT = 120
-FRAME_SIZE = WIDTH * HEIGHT * 2
-WINDOW_NAME = "AI CAP - LIVE CAMERA"
+DEFAULT_FRAME_SIZE = WIDTH * HEIGHT * 2
+WINDOW_NAME = "AI Cap - Live Camera"
 
-latest = None
+# Set True when integrating YOLO so heavy display filters default to OFF
+YOLO_MODE = False
+
+state_lock = threading.Lock()
+latest_raw = None
 latest_id = 0
-lock = threading.Lock()
-running = True
+latest_mode = "RGB565"
+latest_frame_bytes = DEFAULT_FRAME_SIZE
 receive_fps = 0.0
-connected = False
+conn_status = "Connecting..."
+running = True
+
+
+def parse_http_headers(header_bytes):
+    headers = {}
+    lines = header_bytes.decode(errors="replace").split("\r\n")
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return headers
 
 
 def receive_exact(sock, size):
     buf = bytearray(size)
     view = memoryview(buf)
     got = 0
-
     while got < size:
         n = sock.recv_into(view[got:], size - got)
         if n == 0:
             raise ConnectionError("ESP32 disconnected")
         got += n
-
     return bytes(buf)
 
 
-def receiver():
-    global latest, latest_id, receive_fps, connected
+def connect_raw_stream():
+    sock = socket.create_connection((ESP32_IP, PORT), timeout=10)
+    sock.settimeout(10)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+    sock.sendall(
+        b"GET /raw HTTP/1.1\r\n"
+        b"Host: esp32\r\n"
+        b"Connection: close\r\n\r\n"
+    )
+
+    header = bytearray()
+    while b"\r\n\r\n" not in header:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise ConnectionError("No HTTP response")
+        header.extend(chunk)
+        if len(header) > 4096:
+            raise ConnectionError("HTTP header too large")
+
+    if b"200 OK" not in header:
+        raise ConnectionError("ESP32 returned an HTTP error")
+
+    hdrs = parse_http_headers(header)
+    mode = hdrs.get("x-mode", "RGB565").upper()
+    frame_bytes = int(hdrs.get("x-frame-bytes", DEFAULT_FRAME_SIZE))
+    return sock, mode, frame_bytes
+
+
+def receiver_loop():
+    global latest_raw, latest_id, latest_mode, latest_frame_bytes, receive_fps, conn_status
 
     while running:
         sock = None
         try:
-            print("Connecting to AI Cap...")
-            sock = socket.create_connection((ESP32_IP, PORT), timeout=10)
-            sock.settimeout(10)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-
-            sock.sendall(
-                b"GET /raw HTTP/1.1\r\n"
-                b"Host: esp32\r\n"
-                b"Connection: close\r\n\r\n"
-            )
-
-            header = bytearray()
-            while b"\r\n\r\n" not in header:
-                chunk = sock.recv(1)
-                if not chunk:
-                    raise ConnectionError("No HTTP response")
-                header.extend(chunk)
-                if len(header) > 4096:
-                    raise ConnectionError("HTTP header too large")
-
-            if b"200 OK" not in header:
-                raise ConnectionError("ESP32 returned an HTTP error")
-
-            connected = True
-            print("AI Cap connected!")
+            with state_lock:
+                conn_status = "Connecting..."
+            sock, mode, frame_bytes = connect_raw_stream()
+            with state_lock:
+                latest_mode = mode
+                latest_frame_bytes = frame_bytes
+                conn_status = "Connected"
 
             count = 0
-            start = time.time()
+            fps_t0 = time.perf_counter()
 
             while running:
-                raw = receive_exact(sock, FRAME_SIZE)
-
-                with lock:
-                    latest = raw
-                    latest_id += 1
+                raw = receive_exact(sock, frame_bytes)
 
                 count += 1
-                elapsed = time.time() - start
+                elapsed = time.perf_counter() - fps_t0
+                new_fps = None
                 if elapsed >= 2.0:
-                    with lock:
-                        receive_fps = count / elapsed
+                    new_fps = count / elapsed
                     count = 0
-                    start = time.time()
+                    fps_t0 = time.perf_counter()
+
+                with state_lock:
+                    latest_raw = raw
+                    latest_id += 1
+                    if new_fps is not None:
+                        receive_fps = new_fps
 
         except Exception as e:
-            connected = False
             if running:
-                print("Connection error:", e)
+                with state_lock:
+                    conn_status = f"Reconnecting ({type(e).__name__})"
                 time.sleep(1.5)
         finally:
-            connected = False
             if sock:
                 try:
                     sock.close()
@@ -99,122 +122,144 @@ def receiver():
                     pass
 
 
-def convert_frame(raw, swap_bytes, swap_rb):
+def convert_frame(raw, mode, swap_bytes=0, swap_rb=0):
+    if mode == "RGB332":
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(HEIGHT, WIDTH)
+        r = ((arr >> 5) & 0x07) * 255 // 7
+        g = ((arr >> 2) & 0x07) * 255 // 7
+        b = (arr & 0x03) * 255 // 3
+        return np.stack([b, g, r], axis=-1).astype(np.uint8)
+
+    if mode == "GRAY8":
+        gray = np.frombuffer(raw, dtype=np.uint8).reshape(HEIGHT, WIDTH)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    # Default: RGB565 (little-endian [low, high] -> OpenCV BGR5652BGR)
     data = np.frombuffer(raw, dtype=np.uint8).reshape(HEIGHT, WIDTH, 2)
     if swap_bytes:
         data = np.ascontiguousarray(data[:, :, ::-1])
-
     code = cv2.COLOR_BGR5652RGB if swap_rb else cv2.COLOR_BGR5652BGR
     return cv2.cvtColor(data, code)
 
 
-def gray_world_wb(image):
-    """Subtle gray-world white balance correction."""
-    avg = image.mean(axis=(0, 1))
-    gray_mean = avg.mean()
-    scale = np.clip(gray_mean / np.maximum(avg, 1.0), 0.7, 1.4)
-    return np.clip(image.astype(np.float32) * scale, 0, 255).astype(np.uint8)
+def run_yolo(frame):
+    """Placeholder for future YOLO inference on converted BGR frame."""
+    # TODO: Implement YOLO detection here
+    return frame
 
 
-def process_frame(raw, swap_bytes, swap_rb, denoise_strength, sharpness, auto_wb):
-    image = convert_frame(raw, swap_bytes, swap_rb)
-
-    # Focus metric on native 160x120 resolution before filtering
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    focus_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-
-    if auto_wb:
-        image = gray_world_wb(image)
-
-    # Separate luma (Y) and chroma (Cr/Cb): smooth color speckles without blurring edges
-    if denoise_strength > 0:
+def apply_heavy_filters(image, denoise=12, sharpness=0.4):
+    """Optional heavy filters (bilateral, Lanczos4 x2, sharpen); toggle with F."""
+    if denoise > 0:
         ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
         y, cr, cb = cv2.split(ycrcb)
-        cr = cv2.GaussianBlur(cr, (5, 5), 1.4)
-        cb = cv2.GaussianBlur(cb, (5, 5), 1.4)
-        y = cv2.bilateralFilter(
-            y, d=5, sigmaColor=denoise_strength, sigmaSpace=denoise_strength
-        )
+        cr = cv2.GaussianBlur(cr, (5, 5), 1.2)
+        cb = cv2.GaussianBlur(cb, (5, 5), 1.2)
+        y = cv2.bilateralFilter(y, d=5, sigmaColor=denoise, sigmaSpace=denoise)
         image = cv2.cvtColor(cv2.merge([y, cr, cb]), cv2.COLOR_YCrCb2BGR)
 
-    # Two-stage Lanczos4 upscale with mid-stage unsharp mask for crisp, non-blocky edges
-    mid = cv2.resize(image, (320, 240), interpolation=cv2.INTER_LANCZOS4)
+    # Lanczos4 x2 -> sharpen -> Lanczos4 to 640x480
+    mid = cv2.resize(image, (WIDTH * 2, HEIGHT * 2), interpolation=cv2.INTER_LANCZOS4)
     if sharpness > 0:
-        blurred = cv2.GaussianBlur(mid, (0, 0), 1.0)
+        blurred = cv2.GaussianBlur(mid, (0, 0), 0.9)
         mid = cv2.addWeighted(mid, 1.0 + sharpness, blurred, -sharpness, 0)
-
-    upscaled = cv2.resize(mid, (640, 480), interpolation=cv2.INTER_LANCZOS4)
-    return upscaled, focus_score
+    return cv2.resize(mid, (640, 480), interpolation=cv2.INTER_LANCZOS4)
 
 
 def main():
     global running
 
-    thread = threading.Thread(target=receiver, daemon=True)
-    thread.start()
+    filters_enabled = not YOLO_MODE
+
+    rx_thread = threading.Thread(target=receiver_loop, daemon=True)
+    rx_thread.start()
 
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, 640, 480)
 
-    # Default 0/0 matches I2SCamera little-endian RGB565 -> OpenCV BGR
     cv2.createTrackbar("Swap Bytes", WINDOW_NAME, 0, 1, lambda x: None)
     cv2.createTrackbar("Swap Colours", WINDOW_NAME, 0, 1, lambda x: None)
-    cv2.createTrackbar("Denoise", WINDOW_NAME, 16, 50, lambda x: None)
-    cv2.createTrackbar("Sharpness", WINDOW_NAME, 6, 15, lambda x: None)
-    cv2.createTrackbar("Auto WB", WINDOW_NAME, 0, 1, lambda x: None)
+    cv2.createTrackbar("Denoise", WINDOW_NAME, 12, 40, lambda x: None)
+    cv2.createTrackbar("Sharpness", WINDOW_NAME, 4, 15, lambda x: None)
 
-    print("\nAI Cap running!")
-    print("Press S to save a snapshot, Q to quit.")
+    print(f"AI Cap viewer started ({ESP32_IP}:{PORT}/raw)")
+    print("Controls: F = Toggle heavy filters | S = Snapshot | Q = Quit")
 
     last_rendered_id = -1
     last_display = None
+    disp_count = 0
+    disp_t0 = time.perf_counter()
+    display_fps = 0.0
 
     try:
         while True:
-            with lock:
-                raw = latest
+            with state_lock:
+                raw = latest_raw
                 fid = latest_id
-                fps = receive_fps
+                mode = latest_mode
+                fbytes = latest_frame_bytes
+                rx_fps = receive_fps
+                status = conn_status
 
             if raw is not None and (fid != last_rendered_id or last_display is None):
                 swap_bytes = cv2.getTrackbarPos("Swap Bytes", WINDOW_NAME)
                 swap_rb = cv2.getTrackbarPos("Swap Colours", WINDOW_NAME)
-                denoise_strength = cv2.getTrackbarPos("Denoise", WINDOW_NAME)
+                denoise = cv2.getTrackbarPos("Denoise", WINDOW_NAME)
                 sharpness = cv2.getTrackbarPos("Sharpness", WINDOW_NAME) / 10.0
-                auto_wb = cv2.getTrackbarPos("Auto WB", WINDOW_NAME)
 
-                image, focus_score = process_frame(
-                    raw, swap_bytes, swap_rb, denoise_strength, sharpness, auto_wb
-                )
+                frame = convert_frame(raw, mode, swap_bytes, swap_rb)
+                frame = run_yolo(frame)
 
+                if filters_enabled:
+                    display = apply_heavy_filters(frame, denoise, sharpness)
+                else:
+                    display = cv2.resize(frame, (640, 480), interpolation=cv2.INTER_NEAREST)
+
+                disp_count += 1
+                dt = time.perf_counter() - disp_t0
+                if dt >= 2.0:
+                    display_fps = disp_count / dt
+                    disp_count = 0
+                    disp_t0 = time.perf_counter()
+
+                color = (0, 255, 0) if status == "Connected" else (0, 165, 255)
                 cv2.putText(
-                    image,
-                    f"AI CAP | {fps:.2f} FPS | Focus: {focus_score:.0f}",
-                    (15, 30),
+                    display,
+                    f"{status} | Receive FPS: {rx_fps:.2f} | Display FPS: {display_fps:.2f}",
+                    (12, 26),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 255, 0),
+                    0.55,
+                    color,
                     2,
                 )
                 cv2.putText(
-                    image,
-                    "160x120 RGB565 | S: Snapshot | Q: Quit",
-                    (15, 58),
+                    display,
+                    f"Mode: {mode} ({fbytes} B) | Filters(F): {'ON' if filters_enabled else 'OFF'}",
+                    (12, 50),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
+                    0.48,
                     (255, 255, 255),
                     1,
                 )
 
-                last_display = image
+                last_display = display
                 last_rendered_id = fid
                 cv2.imshow(WINDOW_NAME, last_display)
+            elif raw is None:
+                blank = np.zeros((480, 640, 3), dtype=np.uint8)
+                cv2.putText(blank, f"AI Cap | {status}", (20, 240),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                cv2.imshow(WINDOW_NAME, blank)
 
             key = cv2.waitKey(15) & 0xFF
             if key == ord("q"):
                 break
+            elif key == ord("f"):
+                filters_enabled = not filters_enabled
+                last_rendered_id = -1  # Force immediate re-render
+                print(f"Heavy filters: {'ON' if filters_enabled else 'OFF'}")
             elif key == ord("s") and last_display is not None:
-                fname = time.strftime("snapshot_%Y%m%d_%H%M%S.png")
+                fname = time.strftime("snap_%Y%m%d_%H%M%S.png")
                 cv2.imwrite(fname, last_display)
                 print(f"Saved {fname}")
 
