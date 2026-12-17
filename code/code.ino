@@ -161,6 +161,21 @@ void loop() {
     if (line == "\r" || line.length() == 0) break;
   }
 
+  if (request.indexOf("GET /status") >= 0) {
+    char json[192];
+    snprintf(json, sizeof(json),
+             "{\"xres\":%d,\"yres\":%d,\"rssi\":%d,\"freeHeap\":%u,\"maxAlloc\":%u}",
+             camera->xres, camera->yres, WiFi.RSSI(),
+             ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    client.println("HTTP/1.1 200 OK");
+    client.println("Content-Type: application/json");
+    client.println("Connection: close");
+    client.println();
+    client.print(json);
+    client.stop();
+    return;
+  }
+
   if (request.indexOf("GET /raw") < 0) {
     client.println("HTTP/1.1 404 Not Found");
     client.println("Connection: close");
@@ -179,131 +194,58 @@ void loop() {
 
   Serial.println("Stream started");
 
-  uint8_t* txBuffer = (uint8_t*)malloc(frameSize);
-  if (txBuffer == nullptr) {
-    unsigned long capMs = 0, sendMs = 0, frames = 0, lastPrint = millis();
-    while (client.connected()) {
-      unsigned long c0 = millis();
-      camera->oneFrame();
-      capMs += millis() - c0;
-
-      const uint8_t* frame = (const uint8_t*)camera->frame;
-      unsigned long s0 = millis();
-      size_t total = 0;
-      unsigned long zeroSince = 0;
-      while (total < frameSize && client.connected()) {
-        size_t n = client.write(frame + total, frameSize - total);
-        if (n == 0) {
-          if (zeroSince == 0) zeroSince = millis();
-          if (millis() - zeroSince > 500) break;
-          delay(1);
-          continue;
-        }
-        zeroSince = 0;
-        total += n;
-      }
-      sendMs += millis() - s0;
-      if (total != frameSize) break;
-      frames++;
-      if (millis() - lastPrint >= 2000) {
-        Serial.printf("FPS: %.2f | capture: %lu ms | send: %lu ms | RSSI: %d\n",
-                      frames * 1000.0 / (millis() - lastPrint),
-                      frames ? capMs / frames : 0,
-                      frames ? sendMs / frames : 0,
-                      WiFi.RSSI());
-        frames = 0; capMs = 0; sendMs = 0; lastPrint = millis();
-      }
-    }
-    client.stop();
-    Serial.println("Stream stopped");
-    return;
-  }
-
-  // Pipelined double-buffer: Core 0 sends txBuffer while Core 1 captures next frame
-  struct TxCtx {
-    WiFiClient* client;
-    uint8_t* buf;
-    size_t len;
-    SemaphoreHandle_t readySem;
-    SemaphoreHandle_t doneSem;
-    volatile bool stop;
-    volatile bool ok;
-    volatile unsigned long sendMs;
-  };
-
-  TxCtx ctx = {
-    &client, txBuffer, frameSize,
-    xSemaphoreCreateBinary(), xSemaphoreCreateBinary(),
-    false, true, 0
-  };
-  xSemaphoreGive(ctx.doneSem);
-
-  auto txTaskFn = [](void* arg) {
-    TxCtx* c = (TxCtx*)arg;
-    while (true) {
-      xSemaphoreTake(c->readySem, portMAX_DELAY);
-      if (c->stop) break;
-      unsigned long s0 = millis();
-      size_t total = 0;
-      unsigned long zeroSince = 0;
-      while (total < c->len && c->client->connected()) {
-        size_t n = c->client->write(c->buf + total, c->len - total);
-        if (n == 0) {
-          if (zeroSince == 0) zeroSince = millis();
-          if (millis() - zeroSince > 500) break;
-          vTaskDelay(1);
-          continue;
-        }
-        zeroSince = 0;
-        total += n;
-      }
-      c->sendMs = millis() - s0;
-      c->ok = (total == c->len);
-      xSemaphoreGive(c->doneSem);
-    }
-    vTaskDelete(nullptr);
-  };
-
-  TaskHandle_t txTask = nullptr;
-  xTaskCreatePinnedToCore(txTaskFn, "wifi_tx", 4096, &ctx, 1, &txTask, 0);
-
-  unsigned long capMs = 0, sendMsSum = 0, frames = 0, lastPrint = millis();
+  unsigned long capMs = 0, sendMs = 0, frames = 0, dropped = 0;
+  unsigned long lastPrint = millis();
 
   while (client.connected()) {
+    // 1. Capture one QQVGA RGB565 frame into camera->frame
     unsigned long c0 = millis();
     camera->oneFrame();
     capMs += millis() - c0;
 
-    // Wait for previous Wi-Fi send to finish before swapping into txBuffer
-    xSemaphoreTake(ctx.doneSem, portMAX_DELAY);
-    if (!ctx.ok) break;
-    sendMsSum += ctx.sendMs;
+    // 2. Transmit raw frame over TCP without starving Core 0 Wi-Fi tasks
+    const uint8_t* frame = (const uint8_t*)camera->frame;
+    unsigned long s0 = millis();
+    size_t total = 0;
+    unsigned long zeroSince = 0;
 
-    memcpy(txBuffer, camera->frame, frameSize);
-    xSemaphoreGive(ctx.readySem);
+    while (total < frameSize && client.connected()) {
+      size_t chunk = frameSize - total;
+      if (chunk > 4096) chunk = 4096;
+      size_t n = client.write(frame + total, chunk);
+      if (n == 0) {
+        if (zeroSince == 0) zeroSince = millis();
+        if (millis() - zeroSince > 500) {
+          dropped++;
+          break;
+        }
+        delay(1);
+        continue;
+      }
+      zeroSince = 0;
+      total += n;
+    }
+    sendMs += millis() - s0;
+
+    if (total != frameSize) break;
     frames++;
 
     if (millis() - lastPrint >= 2000) {
-      Serial.printf("FPS: %.2f | capture: %lu ms | send: %lu ms | RSSI: %d\n",
-                    frames * 1000.0 / (millis() - lastPrint),
+      unsigned long dt = millis() - lastPrint;
+      Serial.printf("FPS: %.2f | cap: %lu ms | send: %lu ms | total: %lu ms | RSSI: %d | heap: %u\n",
+                    frames * 1000.0 / dt,
                     frames ? capMs / frames : 0,
-                    frames ? sendMsSum / frames : 0,
-                    WiFi.RSSI());
+                    frames ? sendMs / frames : 0,
+                    frames ? dt / frames : 0,
+                    WiFi.RSSI(),
+                    ESP.getFreeHeap());
       frames = 0;
       capMs = 0;
-      sendMsSum = 0;
+      sendMs = 0;
       lastPrint = millis();
     }
   }
 
-  xSemaphoreTake(ctx.doneSem, pdMS_TO_TICKS(1000));
-  ctx.stop = true;
-  xSemaphoreGive(ctx.readySem);
-  delay(20);
-  vSemaphoreDelete(ctx.readySem);
-  vSemaphoreDelete(ctx.doneSem);
-  free(txBuffer);
-
   client.stop();
-  Serial.println("Stream stopped");
+  Serial.printf("Stream stopped (incomplete: %lu)\n", dropped);
 }

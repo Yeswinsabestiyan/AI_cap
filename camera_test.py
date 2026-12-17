@@ -1,4 +1,5 @@
 import socket
+import threading
 import time
 import numpy as np
 import cv2
@@ -8,7 +9,17 @@ PORT = 80
 WIDTH = 160
 HEIGHT = 120
 FRAME_SIZE = WIDTH * HEIGHT * 2
-WINDOW_NAME = "AI Cap - Camera Test"
+WINDOW_NAME = "AI Cap - Live Camera"
+
+# Shared state between receiver thread and UI thread (no frame queue = zero backlog)
+state_lock = threading.Lock()
+latest_raw = None
+latest_id = 0
+latest_rx_ms = 0.0
+actual_fps = 0.0
+conn_status = "Connecting..."
+reconnect_count = 0
+running = True
 
 
 def receive_exact(sock, size):
@@ -49,94 +60,198 @@ def connect_raw_stream():
     return sock
 
 
-def process_frame(raw, denoise=16, sharpness=0.65):
-    # I2SCamera packs little-endian RGB565; COLOR_BGR5652BGR outputs OpenCV BGR directly
+def receiver_loop():
+    global latest_raw, latest_id, latest_rx_ms, actual_fps, conn_status, reconnect_count
+
+    while running:
+        sock = None
+        try:
+            with state_lock:
+                conn_status = "Connecting..."
+            sock = connect_raw_stream()
+            with state_lock:
+                conn_status = "Connected"
+
+            count = 0
+            fps_t0 = time.perf_counter()
+
+            while running:
+                ft0 = time.perf_counter()
+                raw = receive_exact(sock, FRAME_SIZE)
+                rx_ms = (time.perf_counter() - ft0) * 1000.0
+
+                count += 1
+                elapsed = time.perf_counter() - fps_t0
+                new_fps = None
+                if elapsed >= 2.0:
+                    new_fps = count / elapsed
+                    count = 0
+                    fps_t0 = time.perf_counter()
+
+                with state_lock:
+                    latest_raw = raw
+                    latest_id += 1
+                    latest_rx_ms = rx_ms
+                    if new_fps is not None:
+                        actual_fps = new_fps
+
+        except Exception as e:
+            if running:
+                with state_lock:
+                    conn_status = f"Reconnecting ({type(e).__name__})"
+                    reconnect_count += 1
+                time.sleep(1.5)
+        finally:
+            if sock:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+
+def gray_world_wb(image):
+    avg = image.mean(axis=(0, 1))
+    scale = np.clip(avg.mean() / np.maximum(avg, 1.0), 0.7, 1.4)
+    return np.clip(image.astype(np.float32) * scale, 0, 255).astype(np.uint8)
+
+
+def process_frame(raw, swap_bytes=0, swap_rb=0, denoise=12, sharpness=0.4, auto_wb=0, scale=4):
+    # I2SCamera packs little-endian RGB565; COLOR_BGR5652BGR produces OpenCV BGR directly
     data = np.frombuffer(raw, dtype=np.uint8).reshape(HEIGHT, WIDTH, 2)
-    image = cv2.cvtColor(data, cv2.COLOR_BGR5652BGR)
+    if swap_bytes:
+        data = np.ascontiguousarray(data[:, :, ::-1])
 
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    focus_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    code = cv2.COLOR_BGR5652RGB if swap_rb else cv2.COLOR_BGR5652BGR
+    native_bgr = cv2.cvtColor(data, code)
 
-    # Separate luma (Y) and chroma (Cr/Cb): smooth color speckles without blurring edges
+    # Edge-contrast metric (Laplacian variance on native 160x120; not a physical lens encoder)
+    gray = cv2.cvtColor(native_bgr, cv2.COLOR_BGR2GRAY)
+    edge_metric = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+    img = native_bgr
+    if auto_wb:
+        img = gray_world_wb(img)
+
+    # Optional YCrCb denoising: smooths chroma speckles while keeping luma edges intact
     if denoise > 0:
-        ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+        ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
         y, cr, cb = cv2.split(ycrcb)
-        cr = cv2.GaussianBlur(cr, (5, 5), 1.4)
-        cb = cv2.GaussianBlur(cb, (5, 5), 1.4)
+        cr = cv2.GaussianBlur(cr, (5, 5), 1.2)
+        cb = cv2.GaussianBlur(cb, (5, 5), 1.2)
         y = cv2.bilateralFilter(y, d=5, sigmaColor=denoise, sigmaSpace=denoise)
-        image = cv2.cvtColor(cv2.merge([y, cr, cb]), cv2.COLOR_YCrCb2BGR)
+        img = cv2.cvtColor(cv2.merge([y, cr, cb]), cv2.COLOR_YCrCb2BGR)
 
-    # Two-stage Lanczos4 upscale with mid-stage unsharp mask for crisp, non-blocky edges
-    mid = cv2.resize(image, (320, 240), interpolation=cv2.INTER_LANCZOS4)
-    if sharpness > 0:
-        blurred = cv2.GaussianBlur(mid, (0, 0), 1.0)
-        mid = cv2.addWeighted(mid, 1.0 + sharpness, blurred, -sharpness, 0)
+    scale = max(1, min(4, int(scale)))
+    out_w, out_h = WIDTH * scale, HEIGHT * scale
 
-    display = cv2.resize(mid, (640, 480), interpolation=cv2.INTER_LANCZOS4)
-    return display, focus_score
+    if scale > 1:
+        # 2-stage Lanczos4 when upscaling >= 3x with optional mid-stage unsharp mask
+        if scale >= 3:
+            img = cv2.resize(img, (WIDTH * 2, HEIGHT * 2), interpolation=cv2.INTER_LANCZOS4)
+        if sharpness > 0:
+            blurred = cv2.GaussianBlur(img, (0, 0), 0.9)
+            img = cv2.addWeighted(img, 1.0 + sharpness, blurred, -sharpness, 0)
+        if img.shape[1] != out_w or img.shape[0] != out_h:
+            img = cv2.resize(img, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+    elif sharpness > 0:
+        blurred = cv2.GaussianBlur(img, (0, 0), 0.8)
+        img = cv2.addWeighted(img, 1.0 + sharpness, blurred, -sharpness, 0)
+
+    return img, native_bgr, edge_metric
 
 
 def main():
-    print(f"Connecting to ESP32 camera at {ESP32_IP}:{PORT}/raw ...")
-    sock = None
-    fps = 0.0
-    count = 0
-    fps_start = time.time()
+    global running
+
+    rx_thread = threading.Thread(target=receiver_loop, daemon=True)
+    rx_thread.start()
+
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_NAME, 640, 480)
+
+    cv2.createTrackbar("Swap Bytes", WINDOW_NAME, 0, 1, lambda x: None)
+    cv2.createTrackbar("Swap R/B", WINDOW_NAME, 0, 1, lambda x: None)
+    cv2.createTrackbar("Denoise", WINDOW_NAME, 12, 40, lambda x: None)
+    cv2.createTrackbar("Sharpness", WINDOW_NAME, 4, 15, lambda x: None)
+    cv2.createTrackbar("Auto WB", WINDOW_NAME, 0, 1, lambda x: None)
+    cv2.createTrackbar("Scale (1-4x)", WINDOW_NAME, 4, 4, lambda x: None)
+
+    print(f"Starting AI Cap receiver for {ESP32_IP}:{PORT}/raw ...")
+    print("Controls: S = Save snapshot (native + display) | Q = Quit")
+
+    last_rendered_id = -1
+    last_display = None
+    last_native = None
 
     try:
         while True:
-            try:
-                if sock is None:
-                    sock = connect_raw_stream()
-                    print("Connected to /raw stream! Press S to save snapshot, Q to quit.")
-                    count = 0
-                    fps_start = time.time()
+            with state_lock:
+                raw = latest_raw
+                fid = latest_id
+                rx_ms = latest_rx_ms
+                fps = actual_fps
+                status = conn_status
+                reconn = reconnect_count
 
-                raw = receive_exact(sock, FRAME_SIZE)
-                frame, focus_score = process_frame(raw)
+            if raw is not None and (fid != last_rendered_id or last_display is None):
+                swap_bytes = cv2.getTrackbarPos("Swap Bytes", WINDOW_NAME)
+                swap_rb = cv2.getTrackbarPos("Swap R/B", WINDOW_NAME)
+                denoise = cv2.getTrackbarPos("Denoise", WINDOW_NAME)
+                sharpness = cv2.getTrackbarPos("Sharpness", WINDOW_NAME) / 10.0
+                auto_wb = cv2.getTrackbarPos("Auto WB", WINDOW_NAME)
+                scale = max(1, cv2.getTrackbarPos("Scale (1-4x)", WINDOW_NAME))
 
-                count += 1
-                elapsed = time.time() - fps_start
-                if elapsed >= 2.0:
-                    fps = count / elapsed
-                    count = 0
-                    fps_start = time.time()
+                display, native_bgr, edge_metric = process_frame(
+                    raw, swap_bytes, swap_rb, denoise, sharpness, auto_wb, scale
+                )
 
+                # Ensure HUD is readable even at 1x/2x scale
+                hud = display
+                if hud.shape[1] < 480:
+                    hud = cv2.resize(hud, (640, 480), interpolation=cv2.INTER_NEAREST)
+
+                color = (0, 255, 0) if status == "Connected" else (0, 165, 255)
                 cv2.putText(
-                    frame,
-                    f"AI Cap | {fps:.2f} FPS | Focus: {focus_score:.0f}",
-                    (15, 30),
+                    hud,
+                    f"{status} | {fps:.2f} FPS | rx: {rx_ms:.0f} ms | reconn: {reconn}",
+                    (12, 26),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 255, 0),
+                    0.58,
+                    color,
                     2,
                 )
-                cv2.imshow(WINDOW_NAME, frame)
+                cv2.putText(
+                    hud,
+                    f"Sensor: {WIDTH}x{HEIGHT} RGB565 | Display: {display.shape[1]}x{display.shape[0]} | Edge: {edge_metric:.0f}",
+                    (12, 50),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48,
+                    (255, 255, 255),
+                    1,
+                )
 
-            except Exception as e:
-                print("Connection error:", e)
-                if sock:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-                    sock = None
-                time.sleep(1.5)
+                last_display = hud
+                last_native = native_bgr
+                last_rendered_id = fid
+                cv2.imshow(WINDOW_NAME, last_display)
+            elif raw is None:
+                # Show connection status while waiting for first frame
+                blank = np.zeros((480, 640, 3), dtype=np.uint8)
+                cv2.putText(blank, f"AI Cap | {status} ({ESP32_IP}:{PORT})", (20, 240),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                cv2.imshow(WINDOW_NAME, blank)
 
-            key = cv2.waitKey(1) & 0xFF
+            key = cv2.waitKey(10) & 0xFF
             if key == ord("q"):
                 break
-            elif key == ord("s") and "frame" in locals():
-                fname = time.strftime("test_snapshot_%Y%m%d_%H%M%S.png")
-                cv2.imwrite(fname, frame)
-                print(f"Saved {fname}")
+            elif key == ord("s") and last_display is not None and last_native is not None:
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                cv2.imwrite(f"snap_native_{ts}.png", last_native)
+                cv2.imwrite(f"snap_display_{ts}.png", last_display)
+                print(f"Saved snap_native_{ts}.png and snap_display_{ts}.png")
 
     finally:
-        if sock:
-            try:
-                sock.close()
-            except OSError:
-                pass
+        running = False
         cv2.destroyAllWindows()
 
 
