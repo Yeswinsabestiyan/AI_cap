@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.pyo
+snapshot_*.png
+test_snapshot_*.png
